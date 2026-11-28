@@ -50,7 +50,40 @@ The H.264 headers should report `max_num_ref_frames = 1`, `bit_rate_scale = 2`,
 1,120,000 bit/s even if the container reports a slightly different average.
 [FFmpeg codec documentation](https://ffmpeg.org/ffmpeg-codecs.html#libx264_002c-libx264rgb)
 
-## Confirm the slot and save the current files
+## Install with evocode
+
+Use evocode with the SSH extra on macOS or Linux. The install checks that the
+unit is already coded for the 1280×480 display and `Animation + M`.
+Set `NBT_DEV_HOST` to the head unit's dev SSH address and `NBT_DIAG_HOST` to the
+HSFZ address on the same car. Set `NBTEVO_OWN_VIN` to your car's VIN and keep
+its verified SSH host key in `~/.ssh/known_hosts` or pass `--known-hosts`.
+Choose a new local directory outside the repository for each installation.
+
+```bash
+state="$HOME/nbt-backups/startup-001"
+evocode startup install --host "$NBT_DEV_HOST" --diag-host "$NBT_DIAG_HOST" \
+  --avi "$media/$avi" --png "$media/$png" --state-dir "$state"
+```
+
+The default dry run checks the media locally. Add `--commit` to save both
+originals, verify both staged files on the unit and install the pair. Retain
+the whole state directory. If an update fails after a rename, evocode attempts
+to restore both originals. Run the following command with the same directory
+to preview an explicit rollback, then add `--commit` to restore both files.
+
+```bash
+evocode startup rollback --host "$NBT_DEV_HOST" --diag-host "$NBT_DIAG_HOST" \
+  --state-dir "$state"
+```
+
+Installation and rollback return the asset partition to read-only and leave
+iDrive running. Check the animation on the next normal startup. If the state
+directory has an `intent.json` and an interrupted operation left an empty
+transaction lock, confirm that all installers have stopped before using
+`startup rollback --recover-empty-lock --commit` with the same connection
+options and state directory.
+
+## Manual installation over SSH
 
 Work on your own head unit over local ENET, with root SSH already available
 and a verified SSH host key in `known_hosts`. See the [operator guide](../AGENTS.md)
@@ -96,7 +129,7 @@ printf '%s\n' "$backup"
 )
 ```
 
-## Install and verify
+### Install and verify
 
 Run this block after verifying the slot and saving both files. It uploads and
 compares both files before replacing either one. Same-directory renames give

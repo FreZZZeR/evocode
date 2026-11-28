@@ -60,21 +60,30 @@ def _paramiko():
 
 def connect(host: str, *, user: str = "root", password: Optional[str] = None,
             key_filename: Optional[str] = None, port: int = 22, timeout: float = 15.0,
-            modern: bool = False):
+            modern: bool = False, known_hosts: Optional[str] = None):
     """A paramiko SSHClient. Default: coerce the legacy ``ssh-rsa`` signature the old QNX sshd needs.
 
     ``modern=True`` skips that coercion, for a modern sshd — e.g. an emulator's console bridge, or any
     host that (correctly) rejects ``ssh-rsa``.
+    ``known_hosts`` enables strict host-key verification using that file before authentication.
     """
     paramiko = _paramiko()
     cli = paramiko.SSHClient()
-    cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    # The old QNX sshd omits server-sig-algs, so paramiko 2.9+ won't fall back to ssh-rsa (LP#1973241)
-    # unless the SHA-2 RSA variants are disabled. A modern sshd rejects ssh-rsa, so skip it there.
-    disabled = {} if modern else {"pubkeys": ["rsa-sha2-512", "rsa-sha2-256"]}
-    cli.connect(host, port=port, username=user, password=password, key_filename=key_filename,
-                timeout=timeout, allow_agent=key_filename is None and password is None,
-                look_for_keys=key_filename is None, disabled_algorithms=disabled)
+    try:
+        if known_hosts is not None:
+            cli.load_host_keys(known_hosts)
+            cli.set_missing_host_key_policy(paramiko.RejectPolicy())
+        else:
+            cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        # The old QNX sshd omits server-sig-algs, so paramiko 2.9+ won't fall back to ssh-rsa (LP#1973241)
+        # unless the SHA-2 RSA variants are disabled. A modern sshd rejects ssh-rsa, so skip it there.
+        disabled = {} if modern else {"pubkeys": ["rsa-sha2-512", "rsa-sha2-256"]}
+        cli.connect(host, port=port, username=user, password=password, key_filename=key_filename,
+                    timeout=timeout, allow_agent=key_filename is None and password is None,
+                    look_for_keys=key_filename is None, disabled_algorithms=disabled)
+    except Exception:
+        cli.close()
+        raise
     return cli
 
 

@@ -128,8 +128,9 @@ root/SSH is enabled (OPT_DEBUG), why it's an ENET flash and not itself an SSH op
 
 ## Custom startup animation
 
-Prepare a compatible AVI and matching PNG, then install them in the NBT EVO M slot
-over SSH. [Startup animation recipe](docs/startup-animation.md)
+Use `evocode startup install` to install a compatible AVI and PNG in the NBT EVO
+M slot and `evocode startup rollback` to restore both originals.
+[Startup animation recipe](docs/startup-animation.md)
 
 ## License & provenance
 

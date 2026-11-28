@@ -123,7 +123,8 @@ inode, dry-run по умолчанию (`fw pull` снимет живой бин
 
 ## Кастомная заставка запуска
 
-Подготовка совместимых AVI и PNG и установка в слот M на NBT EVO по SSH.
+Команда `evocode startup install` устанавливает AVI и PNG в слот M на NBT EVO,
+а `evocode startup rollback` восстанавливает оба оригинала.
 [Рецепт заставки запуска](docs/startup-animation.ru.md)
 
 ## Лицензия и провенанс

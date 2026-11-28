@@ -706,6 +706,56 @@ def cmd_fw_revert(a) -> int:
     return 0 if ok else 1
 
 
+def cmd_startup(a) -> int:
+    install = a.startup_cmd == "install"
+    try:
+        from . import fw, fw_bundle, startup
+
+        if install:
+            payloads = startup.read_assets(a.avi, a.png)
+            print("Install AVI and PNG in the 1280×480 M startup slot (%s):" % startup.VERSION)
+            for path, data in payloads.items():
+                print("  %s (%d bytes)" % (path, len(data)))
+        else:
+            intent = fw_bundle.read_intent(a.state_dir)
+            startup.check_intent(intent)
+            print("Restore both original M startup files from transaction %s" % intent["id"])
+        print("Transaction directory: %s" % Path(a.state_dir).absolute())
+        if not a.commit:
+            if install:
+                print("Save both originals, stage and verify both files, then replace them and restore read-only.")
+            print("-- DRY RUN -- no network connection. Add --commit to write. NBT is never restarted.")
+            return 0
+        if not a.diag_host:
+            raise ValueError("--commit requires --diag-host to verify the connected car's VIN")
+        consent.owned_vin()
+        with Hsfz(a.diag_host) as h:
+            uds = Uds(h, TGT_HU)
+            consent.assert_owned(uds.read_vin())
+            if install:
+                startup.check_coding(uds)
+        with fw.connect(a.host, user=a.user, password=a.password, key_filename=a.key, port=a.port,
+                        modern=a.modern, known_hosts=str(Path(a.known_hosts).expanduser())) as client:
+            remote = startup.StartupRemote(client)
+            remote.prepare(recovery_id=None if install else intent["id"])
+            try:
+                if install:
+                    state = fw_bundle.install(remote, payloads, a.state_dir,
+                                              backup_root=startup.BACKUP_ROOT, lock_path=startup.LOCK)
+                else:
+                    if a.recover_empty_lock:
+                        fw_bundle.recover_empty_lock(remote, a.state_dir, lock_path=startup.LOCK)
+                    state = fw_bundle.rollback(remote, a.state_dir, check_intent=startup.check_intent)
+            finally:
+                remote.restore_read_only()
+            remote.verify_aliases()
+        print("Startup assets %s and verified. NBT was not restarted." % state["state"])
+        return 0
+    except (HsfzError, OSError, ValueError, RuntimeError, ImportError) as exc:
+        print("error: %s" % exc, file=sys.stderr)
+        return 2
+
+
 # ---- parser --------------------------------------------------------------------
 
 def _target(x: str) -> int:
@@ -874,6 +924,22 @@ def build_parser() -> argparse.ArgumentParser:
     ssh_opts(g); g.add_argument("--remote", required=True); g.add_argument("--mount", default="/fs/sda0")
     g.add_argument("--restart", help="remote command to restart the HMI after revert")
     g.add_argument("--commit", action="store_true"); g.set_defaults(fn=cmd_fw_revert)
+
+    sp = sub.add_parser("startup", help="install or roll back the NBT EVO M startup AVI + PNG")
+    ss = sp.add_subparsers(dest="startup_cmd", required=True)
+    install = ss.add_parser("install", help="install both startup files (dry-run unless --commit)")
+    install.add_argument("--avi", required=True, help="local 1280×480 H.264 AVI")
+    install.add_argument("--png", required=True, help="local 1280×480 fallback still")
+    rollback = ss.add_parser("rollback", help="restore both originals (dry-run unless --commit)")
+    rollback.add_argument("--recover-empty-lock", action="store_true",
+                          help="remove an interrupted empty lock after confirming no installer is running")
+    for command in (install, rollback):
+        ssh_opts(command)
+        command.add_argument("--diag-host", help="HSFZ endpoint on the same car (required with --commit)")
+        command.add_argument("--known-hosts", default="~/.ssh/known_hosts", help="verified SSH host keys")
+        command.add_argument("--state-dir", required=True, help="local transaction directory (retain for rollback)")
+        command.add_argument("--commit", action="store_true")
+        command.set_defaults(fn=cmd_startup)
     return ap
 
 
