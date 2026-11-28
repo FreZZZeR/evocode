@@ -126,6 +126,11 @@ inode, dry-run by default (`fw pull` fetches the live binary to patch, `fw rever
 That step needs a root shell on the unit — see **[docs/root-access.md](docs/root-access.md)** for how
 root/SSH is enabled (OPT_DEBUG), why it's an ENET flash and not itself an SSH operation, and its risks.
 
+## Custom startup animation
+
+Prepare a compatible AVI and matching PNG, then install them in the NBT EVO M slot
+over SSH. [Startup animation recipe](docs/startup-animation.md)
+
 ## License & provenance
 
 Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE). Apache 2.0 was chosen over MIT

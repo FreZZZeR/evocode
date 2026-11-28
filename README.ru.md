@@ -121,6 +121,11 @@ inode, dry-run по умолчанию (`fw pull` снимет живой бин
 Этот шаг требует root-шелла на устройстве — см. **[docs/root-access.md](docs/root-access.ru.md)**: как
 включается root/SSH (OPT_DEBUG), почему это ENET-флеш, а не SSH-операция сама по себе, и его риски.
 
+## Кастомная заставка запуска
+
+Подготовка совместимых AVI и PNG и установка в слот M на NBT EVO по SSH.
+[Рецепт заставки запуска](docs/startup-animation.ru.md)
+
 ## Лицензия и провенанс
 
 Apache License 2.0 — см. [LICENSE](LICENSE) и [NOTICE](NOTICE). Apache 2.0 выбрана вместо MIT ради
