@@ -513,14 +513,15 @@ def cmd_fsc_read(a) -> int:
         u = Uds(h, a.target)
         try:
             u.session(0x03)
-        except (UdsError, RuntimeError):
-            pass                                             # read works in the default session too
+        except (UdsError, RuntimeError) as e:
+            print("warning: UDS session change 10 03 failed: %s. Continuing with FSC reads." % e,
+                  file=sys.stderr)
         for app in appnos:
             try:
                 r = u.routine(0x01, F.SWT_RID, bytes([F.RCO_READ]) + F.swid(app, a.upgrade_index))
                 print("  0x%04X  present      %s" % (app, r[4:].hex() or "(ok)"))
             except UdsError as e:
-                print("  0x%04X  not present / %s" % (app, e))
+                print("  0x%04X  read failed (FSC status unknown) / %s" % (app, e))
     return 0
 
 
