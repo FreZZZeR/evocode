@@ -41,10 +41,8 @@ paramiko / cryptography). What is proven vs. not:
   emulator.** A safe file swap over the dev SSH shell (backup → upload → **size-verify** → rename-over →
   restart). The command sequence runs on real QNX; the SSH file transport itself is **not yet validated on
   a real unit**. See [docs/testing.md](docs/testing.md).
-- **Head restart (`reset`) — proven.** `evocode reset` issues ECUReset `11 01` so the head reboots and
-  re-reads everything (plugins, coding, FSC) **without a power-cycle** — the stock, plugin-free restart,
-  and the re-read path to use where a head's `OnOffDSICommander appreset` is broken. The `write` and
-  `fsc apply` paths already end with it on the real car; VIN-gated.
+- **Head restart (`reset`).** The VIN-gated command sends ECUReset `11 01`, reports the `51 01`
+  acknowledgement, and checks whether the same diagnostic endpoint answers again with the expected VIN.
 
 ## Install
 
@@ -82,6 +80,21 @@ evocode write --host 169.254.199.99 --ncd modified.ncd --key key.json --l3-key l
 # 6. Confirm: read back and diff, and watch the HMI come up. Revert = write backup.ncd.
 evocode read --host 169.254.199.99 -o after.ncd
 ```
+
+## ENET diagnostics
+
+```bash
+evocode discover --bind-ip 169.254.1.10             # local ENET interface address
+evocode identify --host 169.254.199.99              # VIN and full SVK, including SWFL
+evocode fsc read --host 169.254.199.99 --appno 0x0143 --trace fsc.jsonl
+evocode reset --host 169.254.199.99 --verify-timeout 60
+```
+
+Discovery labels the FEM/ZGW gateway and the head unit. The FSC trace records timings, diagnostic addresses,
+session responses and NRCs in a new JSONL file. It omits the VIN, IP and FSC token bytes.
+
+`reset` returns success once it has both the acknowledgement and a fresh VIN reply from the selected ECU.
+If either is unconfirmed, it reports which check failed. Check HMI readiness separately.
 
 ## How it works (one paragraph)
 

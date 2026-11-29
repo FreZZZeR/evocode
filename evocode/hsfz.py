@@ -19,6 +19,8 @@ import struct
 import threading
 import time
 from dataclasses import dataclass
+from math import isfinite
+from string import hexdigits
 from typing import Callable, List, Optional
 
 IDENT_PORT = 6811
@@ -52,9 +54,10 @@ def _parse_ident(payload: bytes, ip: str) -> Endpoint:
         i = text.find(tag)
         return text[i + len(tag): i + len(tag) + n] if i >= 0 else None
 
-    da = field("DIAGADR", 2)
+    da = field("DIAGADR", 2) or ""
+    diag_addr = int(da, 16) if len(da) == 2 and all(c in hexdigits for c in da) else None
     vin = field("BMWVIN", 17)
-    return Endpoint(ip, int(da, 16) if da else None, vin.strip("\x00 ") if vin else None, text)
+    return Endpoint(ip, diag_addr, vin.strip("\x00 ") if vin else None, text)
 
 
 def discover(bind_ip: str, broadcast: str = "169.254.255.255", timeout: float = 3.0) -> List[Endpoint]:
@@ -63,34 +66,39 @@ def discover(bind_ip: str, broadcast: str = "169.254.255.255", timeout: float = 
     ``bind_ip`` is your host's address on that segment (e.g. a 169.254.x.x link-local), so the probe
     leaves the right interface.
     """
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    sock.bind((bind_ip, 0))
-    sock.settimeout(timeout)
-    sock.sendto(struct.pack(">IH", 0, CTRL_IDENT), (broadcast, IDENT_PORT))
+    if not isfinite(timeout) or timeout <= 0:
+        raise ValueError("discovery timeout must be a positive, finite number")
     found: dict[str, Endpoint] = {}
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            data, (ip, _) = sock.recvfrom(4096)
-        except socket.timeout:
-            break
-        if len(data) >= 6 and ip not in found:
-            found[ip] = _parse_ident(data[6:], ip)
-    sock.close()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.bind((bind_ip, 0))
+        sock.settimeout(timeout)
+        sock.sendto(struct.pack(">IH", 0, CTRL_IDENT), (broadcast, IDENT_PORT))
+        deadline = time.monotonic() + timeout
+        while (remaining := deadline - time.monotonic()) > 0:
+            sock.settimeout(remaining)
+            try:
+                data, (ip, _) = sock.recvfrom(4096)
+            except socket.timeout:
+                break
+            if len(data) > 6 and ip not in found:
+                found[ip] = _parse_ident(data[6:], ip)
     return list(found.values())
 
 
 class Hsfz:
     """One TCP/6801 HSFZ session. Set the target per request; the gateway routes by it."""
 
-    def __init__(self, ip: str, source: int = SRC_TESTER, timeout: float = 15.0):
+    def __init__(self, ip: str, source: int = SRC_TESTER, timeout: float = 15.0, *,
+                 deadline: Optional[float] = None):
         self.ip = ip
         self.source = source
         self._timeout = timeout
+        self._deadline = deadline
         self.sock = socket.create_connection((ip, DIAG_PORT), timeout=timeout)
         self.sock.settimeout(timeout)
+        self.uds_observer: Optional[Callable[[str, int, int, bytes], None]] = None
         self._tp_stop: Optional[threading.Event] = None
         self._tp_thread: Optional[threading.Thread] = None
 
@@ -155,11 +163,20 @@ class Hsfz:
 
     def _send(self, target: int, uds: bytes) -> None:
         frame = struct.pack(">IH", 2 + len(uds), CTRL_DATA) + bytes([self.source, target]) + uds
+        self._limit_timeout()
         self.sock.sendall(frame)
+
+    def _limit_timeout(self) -> None:
+        if self._deadline is not None:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("HSFZ deadline expired")
+            self.sock.settimeout(min(self._timeout, remaining))
 
     def _recv_exact(self, n: int) -> bytes:
         buf = b""
         while len(buf) < n:
+            self._limit_timeout()
             chunk = self.sock.recv(n - len(buf))
             if not chunk:
                 raise HsfzError("HSFZ peer closed the connection")
@@ -173,8 +190,13 @@ class Hsfz:
 
     def request(self, target: int, uds: bytes, p2_star: float = 6.0) -> bytes:
         """Send a UDS request and return the raw UDS response, skipping acks/echoes and riding the
-        extended P2* timer across ``7F xx 78`` responsePending frames."""
+        extended P2* timer across ``7F xx 78`` responsePending frames.
+
+        An attached observer receives (direction, source, target, UDS bytes), including pending replies.
+        """
         self._send(target, uds)
+        if self.uds_observer is not None:
+            self.uds_observer("tx", self.source, target, uds)
         deadline = time.time() + p2_star
         while time.time() < deadline:
             try:
@@ -186,6 +208,8 @@ class Hsfz:
             resp = body[2:]                                # strip source, target
             if not resp or resp == uds:
                 continue                                   # some gateways echo the request
+            if self.uds_observer is not None:
+                self.uds_observer("rx", body[0], body[1], resp)
             if len(resp) >= 3 and resp[0] == 0x7F and resp[2] == 0x78:
                 deadline = time.time() + p2_star           # responsePending: keep waiting
                 continue

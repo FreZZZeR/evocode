@@ -7,8 +7,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
+import time
+from contextlib import nullcontext
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Tuple
 
@@ -45,35 +49,130 @@ def _write_order(mem: srec.Mem, scheme: coding.Scheme):
 
 # ---- commands ------------------------------------------------------------------
 
+def cmd_discover(a) -> int:
+    from . import hsfz
+
+    try:
+        if a.bind_ip.is_unspecified:
+            raise ValueError("--bind-ip must select a local ENET address")
+        endpoints = hsfz.discover(str(a.bind_ip), timeout=a.timeout)
+    except (OSError, ValueError) as exc:
+        print("error: ENET discovery failed (%s)" % exc, file=sys.stderr)
+        return 2
+    if not endpoints:
+        print("No HSFZ endpoints answered on %s." % a.bind_ip, file=sys.stderr)
+        return 1
+    roles = {hsfz.TGT_GATEWAY: "FEM/ZGW gateway", TGT_HU: "head unit"}
+    for endpoint in endpoints:
+        addr = endpoint.diag_addr
+        print("%s  DIAGADR %s  %s" % (endpoint.ip, "?" if addr is None else "0x%02X" % addr,
+                                       roles.get(addr, "unknown role")))
+    return 0
+
+
 def cmd_identify(a) -> int:
     with Hsfz(a.host) as h:
         u = Uds(h, a.target)
         vin = u.read_vin()
         svk = u.read_svk()
+    btld = svk.btld
     print("VIN : %s" % vin)
-    print("BTLD: %s" % (svk.btld or "?"))
+    print("BTLD: %s" % (btld or "?"))
     for c in svk.cafds:
         print("CAFD: %s" % c)
+    print("SVK : version=%d prog_dep_checked=%d" % (svk.version, svk.prog_dep_checked))
+    for entry in svk.entries:
+        if entry is not btld and entry.kind != "CAFD":
+            print("%s: %s" % (entry.kind, entry))
     return 0
+
+
+def _reset_vin(h, target: int) -> str:
+    matched = False
+
+    def observe(direction, source, dest, pdu):
+        nonlocal matched
+        if direction == "rx":
+            matched = source == target and dest == h.source and pdu.startswith(b"\x62\xf1\x90")
+
+    h.uds_observer = observe
+    vin = Uds(h, target).read_vin()
+    if not matched:
+        raise RuntimeError("VIN reply did not match the requested ECU and DID")
+    return vin
+
+
+def _verify_reset_link(a, vin: str) -> bool:
+    deadline = time.monotonic() + a.verify_timeout
+    time.sleep(min(1.0, a.verify_timeout / 2))
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            with Hsfz(a.host, timeout=min(1.0, remaining), deadline=deadline) as h:
+                observed_vin = _reset_vin(h, a.target)
+        except (HsfzError, OSError, RuntimeError, UdsError):
+            time.sleep(min(1.0, max(0, deadline - time.monotonic())))
+            continue
+        if time.monotonic() >= deadline:
+            break
+        if observed_vin != vin:
+            print("error: ECU replied after reset but its VIN changed", file=sys.stderr)
+            return False
+        print("Diagnostic link verified to 0x%02X after reset request (VIN matched)." % a.target)
+        return True
+    print("error: diagnostic link to 0x%02X could not be verified within %gs" %
+          (a.target, a.verify_timeout), file=sys.stderr)
+    return False
 
 
 def cmd_reset(a) -> int:
-    # ECUReset hardReset (11 01): the stock, plugin-free way to reboot the head so it re-reads
-    # everything (plugins, coding, FSC) without a power-cycle. This is the re-read path to use
-    # when a head's OnOffDSICommander `appreset` is broken; the write/fsc paths already end with
-    # it. The HU answers 51 01, then drops the diagnostic link as it reboots — that drop is the
-    # reset taking effect, not an error.
-    consent.owned_vin()                                  # action on the car — gate on the owned VIN
+    if not (0 <= a.sub <= 0xFF and 0 <= a.target <= 0xFF):
+        print("error: ECUReset not sent. Subfunction and target must fit in one byte.", file=sys.stderr)
+        return 2
+    if not math.isfinite(a.verify_timeout) or a.verify_timeout <= 0:
+        print("error: ECUReset not sent. --verify-timeout must be positive and finite.", file=sys.stderr)
+        return 2
+    sent = from_target = preflight_ok = False
+    reply = b""
+    failure = None
+
+    def observe(direction, source, dest, pdu):
+        nonlocal sent, from_target
+        if direction == "tx":
+            sent = True
+            print("ECUReset 11 %02X sent to 0x%02X." % (a.sub, a.target), flush=True)
+        else:
+            from_target = source == a.target and dest == h.source
+
     try:
+        consent.owned_vin()
         with Hsfz(a.host) as h:
-            u = Uds(h, a.target)
-            consent.assert_owned(u.read_vin())           # confirm it's your car before rebooting it
-            u.reset(a.sub)
-    except (HsfzError, OSError) as e:
-        print("  (diagnostic link closed as the HU reboots — expected: %s)" % e)
-    print("ECUReset 11 %02X issued to 0x%02X; the head reboots and re-reads everything "
-          "(~1 min, no power-cycle). Watch the HMI come up." % (a.sub, a.target))
-    return 0
+            vin = _reset_vin(h, a.target)
+            consent.assert_owned(vin)
+            preflight_ok = True
+            h.uds_observer = observe
+            reply = Uds(h, a.target).reset(a.sub)
+    except (HsfzError, OSError, RuntimeError, UdsError) as exc:
+        failure = exc
+
+    if not preflight_ok:
+        print("error: ECUReset not sent. %s" % failure, file=sys.stderr)
+        return 2
+    if not sent:
+        print("error: ECUReset transmission unconfirmed. %s" % failure, file=sys.stderr)
+        return 2
+    if from_target and isinstance(failure, UdsError):
+        print("error: ECUReset rejected. %s" % failure, file=sys.stderr)
+        return 2
+
+    expected = bytes([0x51, a.sub & 0x7F])
+    acknowledged = from_target and reply[:2] == expected
+    if acknowledged:
+        print("ECUReset acknowledged by 0x%02X (%s)." % (a.target, expected.hex(" ").upper()), flush=True)
+    else:
+        print("error: ECUReset acknowledgement unconfirmed. %s" % (failure or "Unexpected reply."),
+              file=sys.stderr)
+    reconnected = _verify_reset_link(a, vin)
+    return 0 if acknowledged and reconnected else 2
 
 
 def cmd_read(a) -> int:
@@ -509,7 +608,39 @@ def cmd_fsc_from_log(a) -> int:
 def cmd_fsc_read(a) -> int:
     from . import fsc as F
     appnos = [int(x, 0) for x in a.appno]
-    with Hsfz(a.host) as h:
+    try:
+        output = Path(a.trace).open("x", encoding="utf-8") if a.trace else nullcontext()
+    except OSError as e:
+        print("error: cannot create FSC trace: %s" % e, file=sys.stderr)
+        return 2
+
+    with output as trace, Hsfz(a.host) as h:
+        if trace is not None:
+            started = time.monotonic()
+            swt = F.SWT_RID.to_bytes(2, "big")
+            read_prefix = b"\x31\x01" + swt + bytes([F.RCO_READ])
+
+            def observe(direction: str, source: int, target: int, pdu: bytes) -> None:
+                event = {"elapsed_ms": round((time.monotonic() - started) * 1000, 3),
+                         "direction": direction, "source": "0x%02X" % source,
+                         "target": "0x%02X" % target, "byte_count": len(pdu)}
+                visible = b""
+                # Copy only known diagnostic fields. Successful FSC reads carry private token bytes.
+                if direction == "tx":
+                    if pdu == b"\x10\x03" or (len(pdu) == 9 and pdu.startswith(read_prefix)):
+                        visible = pdu
+                elif len(pdu) >= 3 and pdu[:2] in (b"\x7f\x10", b"\x7f\x31"):
+                    visible = pdu[:3]
+                    event["nrc"] = "0x%02X" % pdu[2]
+                elif pdu[:2] == b"\x50\x03" and len(pdu) in (2, 6):
+                    visible = pdu
+                elif pdu.startswith(b"\x71\x01" + swt):
+                    visible = pdu[:4]
+                event["uds"] = visible.hex(" ").upper() or None
+                event["redacted"] = len(visible) != len(pdu)
+                print(json.dumps(event), file=trace)
+
+            h.uds_observer = observe
         u = Uds(h, a.target)
         try:
             u.session(0x03)
@@ -772,11 +903,19 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--host", required=True, help="HSFZ endpoint IP")
         p.add_argument("--target", type=_target, default=TGT_HU, help="ECU diag address (default 0x63)")
 
-    p = sub.add_parser("identify", help="read SVK: BTLD, CAFD, VIN"); host_target(p); p.set_defaults(fn=cmd_identify)
+    p = sub.add_parser("discover", help="list HSFZ endpoints on the local ENET segment")
+    p.add_argument("--bind-ip", type=IPv4Address, required=True, help="local ENET IPv4 address")
+    p.add_argument("--timeout", type=float, default=3.0, help="discovery window in seconds (default 3)")
+    p.set_defaults(fn=cmd_discover)
 
-    p = sub.add_parser("reset", help="reboot the head (ECUReset 11 01) so it re-reads plugins/coding/FSC — no power-cycle")
+    p = sub.add_parser("identify", help="read VIN and all SVK entries (BTLD, CAFD, SWFL, etc.)")
+    host_target(p); p.set_defaults(fn=cmd_identify)
+
+    p = sub.add_parser("reset", help="request ECUReset, confirm its acknowledgement and verify the diagnostic link")
     host_target(p)
     p.add_argument("--sub", type=_target, default=0x01, help="ECUReset subfunction (default 0x01 hardReset)")
+    p.add_argument("--verify-timeout", type=float, default=60,
+                   help="seconds to allow for the ECU to answer again (default 60)")
     p.set_defaults(fn=cmd_reset)
 
     p = sub.add_parser("read", help="back up live coding to an NCD"); host_target(p)
@@ -874,6 +1013,7 @@ def build_parser() -> argparse.ArgumentParser:
     g = fs.add_parser("read", help="read current FSC status from the car (RCO 0x0B; safe, no SecurityAccess)")
     g.add_argument("--host", required=True); g.add_argument("--target", type=_target, default=TGT_HU)
     g.add_argument("--appno", action="append", required=True, help="application number, e.g. 0x0143 (repeatable)")
+    g.add_argument("--trace", metavar="FILE", help="write a new redacted JSONL trace of the FSC read")
     g.add_argument("--upgrade-index", type=int, default=1); g.set_defaults(fn=cmd_fsc_read)
     g = fs.add_parser("disable", help="disable an FSC by appno (RCO 0x0A + L3; dry-run unless --commit)")
     g.add_argument("--host"); g.add_argument("--target", type=_target, default=TGT_HU)
