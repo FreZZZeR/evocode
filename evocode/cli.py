@@ -608,6 +608,13 @@ def cmd_fsc_from_log(a) -> int:
 def cmd_fsc_read(a) -> int:
     from . import fsc as F
     appnos = [int(x, 0) for x in a.appno]
+    session_swt, session_default = 0x42, 0x01
+    read_sessions = (SESSION_EXTENDED, session_swt)
+    trace_sessions = (*read_sessions, session_default)
+    swt = F.SWT_RID.to_bytes(2, "big")
+    read_option = bytes([F.RCO_READ])
+    read_prefix = b"\x31\x01" + swt + read_option
+    read_response = b"\x71\x01" + swt + read_option
     try:
         output = Path(a.trace).open("x", encoding="utf-8") if a.trace else nullcontext()
     except OSError as e:
@@ -617,8 +624,6 @@ def cmd_fsc_read(a) -> int:
     with output as trace, Hsfz(a.host) as h:
         if trace is not None:
             started = time.monotonic()
-            swt = F.SWT_RID.to_bytes(2, "big")
-            read_prefix = b"\x31\x01" + swt + bytes([F.RCO_READ])
 
             def observe(direction: str, source: int, target: int, pdu: bytes) -> None:
                 event = {"elapsed_ms": round((time.monotonic() - started) * 1000, 3),
@@ -627,33 +632,67 @@ def cmd_fsc_read(a) -> int:
                 visible = b""
                 # Copy only known diagnostic fields. Successful FSC reads carry private token bytes.
                 if direction == "tx":
-                    if pdu == b"\x10\x03" or (len(pdu) == 9 and pdu.startswith(read_prefix)):
+                    if ((len(pdu) == 2 and pdu[0] == 0x10 and pdu[1] in trace_sessions)
+                            or (len(pdu) == 9 and pdu.startswith(read_prefix))):
                         visible = pdu
                 elif len(pdu) >= 3 and pdu[:2] in (b"\x7f\x10", b"\x7f\x31"):
                     visible = pdu[:3]
                     event["nrc"] = "0x%02X" % pdu[2]
-                elif pdu[:2] == b"\x50\x03" and len(pdu) in (2, 6):
+                elif len(pdu) in (2, 6) and pdu[0] == 0x50 and pdu[1] in trace_sessions:
                     visible = pdu
-                elif pdu.startswith(b"\x71\x01" + swt):
-                    visible = pdu[:4]
+                elif pdu.startswith(read_response):
+                    visible = pdu[:6]
                 event["uds"] = visible.hex(" ").upper() or None
                 event["redacted"] = len(visible) != len(pdu)
                 print(json.dumps(event), file=trace)
 
             h.uds_observer = observe
         u = Uds(h, a.target)
+
+        def change_session(sub: int) -> None:
+            if u.session(sub)[:2] != bytes([0x50, sub]):
+                raise RuntimeError("unexpected session echo")
+
+        session_changed = False
+        cleanup_failed = False
         try:
-            u.session(0x03)
-        except (UdsError, RuntimeError) as e:
-            print("warning: UDS session change 10 03 failed: %s. Continuing with FSC reads." % e,
-                  file=sys.stderr)
-        for app in appnos:
-            try:
-                r = u.routine(0x01, F.SWT_RID, bytes([F.RCO_READ]) + F.swid(app, a.upgrade_index))
-                print("  0x%04X  present      %s" % (app, r[4:].hex() or "(ok)"))
-            except UdsError as e:
-                print("  0x%04X  read failed (FSC status unknown) / %s" % (app, e))
-    return 0
+            for sub in read_sessions:
+                try:
+                    change_session(sub)
+                except (UdsError, RuntimeError, HsfzError, OSError) as e:
+                    failure = "UDS session change 10 %02X failed: %s" % (sub, e)
+                    if sub == session_swt and isinstance(e, UdsError) and e.nrc in (0x11, 0x12, 0x7E, 0x7F):
+                        print("warning: %s. Continuing with FSC reads in 0x03." % failure, file=sys.stderr)
+                        continue
+                    print("error: %s" % failure, file=sys.stderr)
+                    return 2
+                session_changed = True
+            for app in appnos:
+                try:
+                    r = u.routine(0x01, F.SWT_RID, read_option + F.swid(app, a.upgrade_index))
+                    if len(r) < 6 or not r.startswith(read_response):
+                        raise ValueError("invalid GetFSC response header or missing RoutineStatus")
+                    status = r[5]
+                    if status == 0xF6:
+                        print("  0x%04X  not present / GetFSC RoutineStatus 0xF6 (FSC_NOT_EXISTENT)" % app)
+                        continue
+                    if status:
+                        raise ValueError("GetFSC RoutineStatus 0x%02X" % status)
+                    if len(r) == 6:
+                        raise ValueError("GetFSC returned no FSC data")
+                    print("  0x%04X  present      %s" % (app, r[4:].hex()))
+                except (UdsError, ValueError) as e:
+                    print("  0x%04X  read failed (FSC status unknown) / %s" % (app, e))
+                except RuntimeError:
+                    print("  0x%04X  read failed (FSC status unknown) / invalid GetFSC response" % app)
+        finally:
+            if session_changed:
+                try:
+                    change_session(session_default)
+                except (UdsError, RuntimeError, HsfzError, OSError) as e:
+                    print("error: UDS session change 10 01 failed: %s" % e, file=sys.stderr)
+                    cleanup_failed = True
+    return 2 if cleanup_failed else 0
 
 
 def cmd_fsc_disable(a) -> int:

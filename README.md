@@ -92,6 +92,8 @@ evocode reset --host 169.254.199.99 --verify-timeout 60
 
 Discovery labels the FEM/ZGW gateway and the head unit. The FSC trace records timings, diagnostic addresses,
 session responses and NRCs in a new JSONL file. It omits the VIN, IP and FSC token bytes.
+`fsc read` follows the E-Sys session sequence (`0x03`, then SWT `0x42`, then default `0x01` after the reads).
+It reports `present` when GetFSC returns an `OK` routine status and FSC data.
 
 `reset` returns success once it has both the acknowledgement and a fresh VIN reply from the selected ECU.
 If either is unconfirmed, it reports which check failed. Check HMI readiness separately.
