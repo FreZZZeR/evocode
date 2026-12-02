@@ -1,28 +1,61 @@
 #!/bin/sh
 # Guardrail: block a push that would publish private data, the work identity, or failing tests.
 . "$(dirname "$0")/_guardrail.sh"
-_here=$(dirname "$0")
 
 guard_check_identity
 
-# 1) The whole tracked tree must be clean (hooks/ excluded so patterns don't self-match).
-_tree=$(git grep -nIE "$GUARD_RE" -- . ':(exclude)hooks/' 2>/dev/null || true)
-[ -n "$_tree" ] && _guard_die "tracked files contain private data" "$_tree"
+_tmp=$(mktemp -d "${TMPDIR:-/tmp}/evocode-pre-push.XXXXXXXX") || _guard_die "cannot create push snapshot"
+trap 'rm -rf "$_tmp"' 0
+trap 'exit 1' HUP INT TERM
+: > "$_tmp/commits"
+: > "$_tmp/tips"
 
-# 2) No commit being pushed may be authored/committed with the work identity.
 while read -r _lref _lsha _rref _rsha; do
     case "$_lsha" in *[!0]*) : ;; *) continue ;; esac   # all-zeros local sha = branch delete
-    if printf '%s' "$_rsha" | grep -qE '^0+$'; then _range="$_lsha"; else _range="$_rsha..$_lsha"; fi
-    _bad=$(git log --format='%ae %ce' "$_range" 2>/dev/null | grep -E "$WORK_EMAIL_RE" || true)
-    [ -n "$_bad" ] && _guard_die "a commit being pushed uses the work identity" \
-"Found: $_bad
-Rewrite author/committer email to igorfrezer@gmail.com before pushing."
+    _tip=$(git --no-replace-objects rev-parse --verify "$_lsha^{commit}") ||
+        _guard_die "cannot resolve outgoing ref to a commit" "$_lref"
+    printf '%s\n' "$_tip" >> "$_tmp/tips" || _guard_die "cannot record outgoing tip" "$_tip"
+
+    # A new ref or an unavailable remote base has no local history boundary.
+    _old=$(git --no-replace-objects rev-parse --quiet --verify "$_rsha^{commit}") || _old=
+    if [ -n "$_old" ]; then
+        git --no-replace-objects rev-list "$_tip" "^$_old" >> "$_tmp/commits" ||
+            _guard_die "cannot list outgoing commits" "$_lref"
+    else
+        git --no-replace-objects rev-list "$_tip" >> "$_tmp/commits" ||
+            _guard_die "cannot list outgoing commits" "$_lref"
+    fi
 done
 
-# 3) Tests must pass (the local verification stage).
-if [ -x "$_here/run-tests.sh" ]; then
-    echo "guardrail: running tests before push..."
-    "$_here/run-tests.sh" || _guard_die "tests failed" "Fix the tests (hooks/run-tests.sh) before pushing."
-fi
+[ -s "$_tmp/tips" ] || exit 0
+sort -u "$_tmp/commits" "$_tmp/tips" > "$_tmp/scan" || _guard_die "cannot sort outgoing commits"
+sort -u "$_tmp/tips" > "$_tmp/test" || _guard_die "cannot sort outgoing tips"
+
+while read -r _commit; do
+    git --no-replace-objects grep -qIEi -e "$GUARD_RE" "$_commit" -- . ':(exclude)hooks/'
+    case $? in
+        0) _guard_die "outgoing commit contains private data" "Review commit $_commit before pushing." ;;
+        1) : ;;
+        *) _guard_die "cannot scan outgoing commit" "$_commit" ;;
+    esac
+    _emails=$(git --no-replace-objects show -s --no-notes --no-show-signature --format='%ae%n%ce' "$_commit") ||
+        _guard_die "cannot read outgoing commit identity" "$_commit"
+    if printf '%s\n' "$_emails" | grep -qiE "$WORK_EMAIL_RE"; then
+        _guard_die "a commit being pushed uses the work identity" "Review author and committer for $_commit."
+    fi
+done < "$_tmp/scan"
+
+_git_env=$(git rev-parse --local-env-vars) || _guard_die "cannot determine local Git environment"
+while read -r _tip; do
+    _snapshot="$_tmp/$_tip"
+    mkdir "$_snapshot" &&
+        git --no-replace-objects archive --format=tar --output="$_tmp/snapshot.tar" "$_tip" &&
+        tar -xf "$_tmp/snapshot.tar" -C "$_snapshot" ||
+        _guard_die "cannot extract outgoing commit snapshot" "$_tip"
+    [ -x "$_snapshot/hooks/run-tests.sh" ] || _guard_die "test runner missing or not executable" "$_tip"
+    echo "guardrail: running tests before push from commit $_tip..."
+    (unset $_git_env PYTHONPATH; cd "$_snapshot" && ./hooks/run-tests.sh) ||
+        _guard_die "tests failed" "Fix the tests in commit $_tip before pushing."
+done < "$_tmp/test"
 
 exit 0
